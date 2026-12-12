@@ -93,6 +93,7 @@ CIPHER_NOTIFY_ID = ADMIN_ID   # кому писать, когда бот не у
 CIPHER_WORDS_FILE = os.path.join(DATA_DIR, "cipher_words.json")  # слова, которые бот выучил сам
 TIERS_FILE = os.path.join(DATA_DIR, "resource_tiers.json")        # тир каждого ресурса по названию
 TOKEN_FILE = os.path.join(DATA_DIR, "token_stats.json")           # последний жетон каждого игрока (рост статов)
+BANS_FILE = os.path.join(DATA_DIR, "blocked_users.json")           # заблокированные игроки (команда /бан)
 ALTAR_FILE = os.path.join(DATA_DIR, "altar_last.json")             # кто вносил руны в прошлый алтарь
 PRICES_FILE = os.path.join(DATA_DIR, "prices.json")               # цены, обновлённые командами /цены и /цена
 
@@ -503,6 +504,9 @@ def build_altar_report(parsed, opener, contributors, note=""):
             lines.append("Не знаю, кто вносил руны: в базе нет данных об авторах.")
         to_pay = 0
         for u, n in sorted(per_user.items(), key=lambda kv: -kv[1]):
+            if is_banned(u):
+                lines.append(f"🚫 {get_full_name(u)}: {n} из {len(ASPECTS)}, без выплаты (заблокирован)")
+                continue
             pct = ALTAR_SHARE_PCT * n
             amount = money_round(total * pct / 100)
             runes_word = "руна" if n == 1 else "руны" if n < 5 else "рун"
@@ -1681,6 +1685,9 @@ HELP_ADMIN = (
     "📢 /все <текст> — рассылка во все рабочие чаты\n"
     "🧹 /стата сброс — очистить статистику этого чата\n"
     "🔎 /кто — перешлите сообщение с этой командой, бот покажет его from_id\n"
+    "🧹 /стереть — полностью стереть данные игрока (статистика, таймеры, жетон), блокировка остаётся\n"
+    "👢 /кик — убрать игрока из беседы (ответом на его сообщение или по id)\n"
+    "🚫 /бан, /разбан, /баны — заблокировать игрока (ответом на его сообщение или по id): рунами пользоваться можно, но без выплат, всё остальное закрыто\n"
     "🆔 /id — ID этого чата"
 )
 
@@ -2869,7 +2876,8 @@ def handle_token_forward(msg, peer_id, user_id, fwd_messages, live=False):
                 text = f"ℹ️ {who}, этот жетон не новее записанного ({token_dt(old['t'])}), пропускаю."
             else:
                 text = format_token_report(who, tok, old, fdate)
-                token_data[key] = {"name": tok["name"], "t": fdate, "lvl": tok["lvl"], "s": tok["s"]}
+                token_data[key] = {"name": tok["name"], "t": fdate, "lvl": tok["lvl"], "s": tok["s"],
+                                   "uid": user_id if user_id > 0 else (old or {}).get("uid")}
                 save_tokens()
         mid = send_msg(peer_id, text)
         if TOKEN_TTL:
@@ -2880,6 +2888,263 @@ def handle_token_forward(msg, peer_id, user_id, fwd_messages, live=False):
             for rid in find_token_requests(peer_id, int(msg.get("date") or time.time())):
                 schedule_delete(rid, TOKEN_TTL)      # «Показать жетон»
     return found
+
+
+# ==========================================
+# 🚫 БЛОКИРОВКА ИГРОКОВ (/бан, /разбан, /баны)
+# ==========================================
+# Заблокированный может только вносить руны (они записываются как обычно), но не получает выплат за алтарь
+# и не получает коды руноблоков. На всё остальное (команды, пересланные ресурсы, таймеры, жетон, шифр)
+# бот отвечает, что он заблокирован. Админа заблокировать нельзя.
+BAN_TTL = None   # None: ответы «вы заблокированы» не удаляются. Число секунд: удалять через столько
+bans_lock = threading.Lock()
+banned = {}   # id игрока (строкой) -> {"t": когда, "name": имя на момент блокировки}
+RE_BAN_ID = re.compile(r"\[id(\d+)\||vk\.com/id(\d+)|\bid(\d{3,})\b|(?<![\w.])(\d{5,12})(?![\w.])", re.I)
+
+
+def load_bans():
+    raw = _load_json(BANS_FILE, {})
+    with bans_lock:
+        banned.clear()
+        banned.update({str(k): v for k, v in raw.get("users", {}).items()})
+
+
+def save_bans():
+    _save_json(BANS_FILE, {"users": banned})
+
+
+def is_banned(user_id):
+    return isinstance(user_id, int) and user_id > 0 and user_id != ADMIN_ID and str(user_id) in banned
+
+
+def ban_targets(msg, args_text, fwd_messages):
+    """Кого имеет в виду админ: id или упоминание в команде, иначе автор ответа / пересланного сообщения."""
+    ids = []
+    for m in RE_BAN_ID.finditer(args_text or ""):
+        v = next(g for g in m.groups() if g)
+        ids.append(int(v))
+    if not ids:
+        for f in fwd_messages:
+            fid = f.get("from_id")
+            if isinstance(fid, int) and fid > 0 and fid not in ids:
+                ids.append(fid)
+    return ids
+
+
+BAN_USAGE = (
+    "ℹ️ Блокировка (админ):\n"
+    "/бан — ответом на сообщение игрока (или с пересланным сообщением)\n"
+    "/бан id123456 или /бан @упоминание — по id\n"
+    "/разбан — так же, снять блокировку\n"
+    "/баны — список заблокированных"
+)
+
+
+def handle_ban_command(msg, peer_id, user_id, text, fwd_messages):
+    parts = text.strip().split(None, 1)
+    head = parts[0].lower() if parts else ""
+    if head == "/стереть":
+        return handle_wipe_command(msg, peer_id, user_id, parts, fwd_messages)
+    if head not in ("/бан", "/разбан", "/баны"):
+        return False
+    if user_id != ADMIN_ID:
+        return True  # не админу молча: пусть не знает, что такая команда есть
+    args = parts[1] if len(parts) > 1 else ""
+
+    if head == "/баны":
+        with bans_lock:
+            rows = sorted(banned.items(), key=lambda kv: kv[1].get("t", 0))
+        if not rows:
+            send_msg(peer_id, "✅ Заблокированных нет.")
+        else:
+            lines = [f"🚫 Заблокированные ({len(rows)}):"]
+            for uid, info in rows:
+                when = datetime.fromtimestamp(info.get("t", 0), MSK).strftime("%d.%m")
+                lines.append(f"• {info.get('name') or 'id' + uid} (id{uid}), с {when}")
+            lines.append("")
+            lines.append("Снять: /разбан id…")
+            send_msg(peer_id, "\n".join(lines))
+        return True
+
+    targets = ban_targets(msg, args, fwd_messages)
+    if not targets:
+        send_msg(peer_id, BAN_USAGE)
+        return True
+    out = []
+    for uid in targets:
+        if uid == ADMIN_ID:
+            out.append("⚠️ Админа заблокировать нельзя.")
+            continue
+        name = get_full_name(uid)
+        if head == "/бан":
+            with bans_lock:
+                already = str(uid) in banned
+                banned[str(uid)] = {"t": time.time(), "name": name}
+                save_bans()
+            removed = 0
+            with timers_lock:
+                for t in list(timers):
+                    if t["user"] == uid:
+                        timers.remove(t)
+                        removed += 1
+                if removed:
+                    save_timers()
+            out.append(f"{'ℹ️ Уже был в блокировке' if already else '🚫 Заблокирован'}: {name}"
+                       + (f" (таймеров снято: {removed})" if removed else ""))
+        else:
+            with bans_lock:
+                was = banned.pop(str(uid), None) is not None
+                save_bans()
+            out.append(f"✅ Разблокирован: {name}" if was else f"ℹ️ {name} и не был заблокирован")
+    send_msg(peer_id, "\n".join(out))
+    return True
+
+
+def wipe_player_data(uid, dry=False):
+    """Стирает всё про игрока: статистику сборов во всех чатах, таймеры, жетон, авторство рун.
+    Сама блокировка остаётся. dry=True: только посчитать. Возвращает словарь с числами."""
+    res = {"stats": 0, "timers": 0, "tokens": 0, "runes": 0}
+    full = get_full_name(uid).lower()
+    full_rev = " ".join(reversed(full.split()))
+    with stats_lock:
+        for pid, recs in stats.items():
+            mine = [r for r in recs if r.get("u") == uid]
+            res["stats"] += len(mine)
+            if mine and not dry:
+                recs[:] = [r for r in recs if r.get("u") != uid]
+                stats_seen[pid] = {r.get("k") for r in recs}
+        if not dry and res["stats"]:
+            save_stats()
+    with timers_lock:
+        mine = [t for t in timers if t["user"] == uid]
+        res["timers"] = len(mine)
+        if mine and not dry:
+            for t in mine:
+                timers.remove(t)
+            save_timers()
+    with token_lock:
+        keys = [k for k, v in token_data.items()
+                if v.get("uid") == uid or (v.get("uid") is None and k in (full, full_rev))]
+        res["tokens"] = len(keys)
+        if keys and not dry:
+            for k in keys:
+                del token_data[k]
+            save_tokens()
+    with data_lock:
+        mine = [a for a, v in runes.items() if rune_owner(v) == uid]
+        res["runes"] = len(mine)
+        if mine and not dry:
+            for a in mine:
+                runes[a]["u"] = None  # руна (код) остаётся для команды, автора нет: выплат не будет
+            save_data(runes)
+    return res
+
+
+def handle_wipe_command(msg, peer_id, user_id, parts, fwd_messages):
+    """/стереть <игрок> (админ): показывает, что будет стёрто; /стереть <игрок> подтвердить: стирает."""
+    if user_id != ADMIN_ID:
+        return True  # не админу молча: пусть не знает, что такая команда есть
+    args = parts[1] if len(parts) > 1 else ""
+    confirm = "подтверд" in args.lower()
+    targets = ban_targets(msg, args, fwd_messages)
+    targets = [t for t in targets if t != ADMIN_ID]
+    if not targets:
+        send_msg(peer_id, "ℹ️ Полная очистка данных игрока (админ):\n"
+                          "/стереть — ответом на сообщение игрока или по id, покажет, что будет стёрто\n"
+                          "/стереть id123456 подтвердить — стереть\n"
+                          "Стирается: статистика сборов, таймеры, жетон, авторство рун. Блокировка остаётся.")
+        return True
+    out = []
+    for uid in targets:
+        res = wipe_player_data(uid, dry=not confirm)
+        name = get_full_name(uid)
+        body = (f"записей статистики {res['stats']}, таймеров {res['timers']}, "
+                f"жетонов {res['tokens']}, рун с его авторством {res['runes']}")
+        if confirm:
+            out.append(f"🧹 {name}: стёрто. {body[0].upper() + body[1:]}")
+        else:
+            out.append(f"🧹 {name}: будет стёрто: {body}.\nПодтвердить: /стереть id{uid} подтвердить")
+    send_msg(peer_id, "\n\n".join(out))
+    return True
+
+
+BAN_TRAP_REPLIES = [
+    "{name}, помимо того, что вы опущены, так ещё и заблокированы в системе.",
+]
+BAN_TRAP_TTL = None   # None: ответ висит всегда, число секунд: удалить через столько
+BAN_TRAP_COMMANDS = {"/сосать"}   # кто напишет такую команду, сразу попадает в блокировку (в /помощь не показывается)
+
+
+def handle_ban_trap(peer_id, user_id, clean_text):
+    parts = clean_text.split()
+    if not parts or parts[0] not in BAN_TRAP_COMMANDS:
+        return False
+    if not isinstance(user_id, int) or user_id <= 0 or user_id == ADMIN_ID:
+        return True  # админа и сообщества не баним, команду просто игнорируем
+    name = get_full_name(user_id)
+    with bans_lock:
+        already = str(user_id) in banned
+        if not already:
+            banned[str(user_id)] = {"t": time.time(), "name": name}
+            save_bans()
+    with timers_lock:
+        mine = [t for t in timers if t["user"] == user_id]
+        for t in mine:
+            timers.remove(t)
+        if mine:
+            save_timers()
+    mid = send_msg(peer_id, random.choice(BAN_TRAP_REPLIES).format(name=name))
+    if BAN_TRAP_TTL:
+        schedule_delete(mid, BAN_TRAP_TTL)
+    print(f"🚫 Автобан за {parts[0]}: {name} (id{user_id}) в {peer_id}")
+    return True
+
+
+def handle_kick_command(msg, peer_id, user_id, text, fwd_messages):
+    """/кик (админ): убрать игрока из беседы. Ответом на его сообщение или по id. Нужны права админа беседы."""
+    parts = text.strip().split(None, 1)
+    if not parts or parts[0].lower() != "/кик":
+        return False
+    if user_id != ADMIN_ID:
+        return True  # не админу молча: пусть не знает, что такая команда есть
+    if peer_id < 2000000000:
+        send_msg(peer_id, "ℹ️ Кикать можно только из беседы.")
+        return True
+    targets = [t for t in ban_targets(msg, parts[1] if len(parts) > 1 else "", fwd_messages) if t != ADMIN_ID]
+    if not targets:
+        send_msg(peer_id, "ℹ️ /кик — ответом на сообщение игрока или /кик id123456: убрать из беседы.")
+        return True
+    out = []
+    for uid in targets:
+        name = get_full_name(uid)
+        try:
+            with api_lock:
+                vk.messages.removeChatUser(chat_id=peer_id - 2000000000, member_id=uid)
+            out.append(f"👢 {name} удалён из беседы.")
+        except Exception as e:
+            print(f"⚠️ Не удалось кикнуть {uid} из {peer_id}: {e}")
+            out.append(f"⚠️ Не получилось убрать {name}: нужны права администратора беседы или его уже нет в чате.")
+    send_msg(peer_id, "\n".join(out))
+    return True
+
+
+def is_rune_forward(fwd):
+    low = (fwd.get("text") or "").lower()
+    return fwd.get("from_id") == ATRAXIS_ID and "реликвия активна" in low and "аспект:" in low
+
+
+def handle_banned_message(msg, peer_id, user_id, text, fwd_messages):
+    """Для заблокированного: True (и ответ «вы заблокированы»), если сообщение что-то просило у бота.
+    Простая болтовня и пересылка рун проходят дальше как обычно."""
+    game = [f for f in fwd_messages if f.get("from_id") in (ATRAXIS_ID, AURORA_ID)]
+    only_runes = bool(game) and all(is_rune_forward(f) for f in game)
+    asks = text.startswith("/") or (game and not only_runes)
+    if not asks:
+        return False
+    mid = send_msg(peer_id, f"🚫 {get_name(user_id)}, вы заблокированы в системе бота: команды, таймеры и учёт ресурсов вам недоступны.")
+    if BAN_TTL:
+        schedule_delete(mid, BAN_TTL)
+    return True
 
 
 # ==========================================
@@ -2909,6 +3174,21 @@ def handle_message(msg):
 
     # «дел» ответом на сообщение (только админ): удалить его и саму команду
     if handle_delete_command(msg, peer_id, user_id, clean_text):
+        return
+
+    # Команда-ловушка: кто её написал, тот в блокировке
+    if handle_ban_trap(peer_id, user_id, clean_text):
+        return
+
+    # Кик из беседы (админ)
+    if handle_kick_command(msg, peer_id, user_id, text, fwd_messages):
+        return
+
+    # Блокировка игроков (админ): /бан, /разбан, /баны
+    if handle_ban_command(msg, peer_id, user_id, text, fwd_messages):
+        return
+    # Заблокированному на любые просьбы к боту отвечаем отказом; пересылка рун проходит как обычно
+    if is_banned(user_id) and handle_banned_message(msg, peer_id, user_id, text, fwd_messages):
         return
 
     # Терминал шифра от ИИ Авроры и вердикт игры приходят от Атраксиса (обычно в личке с ним)
@@ -3356,6 +3636,7 @@ load_altar()
 load_reward_prices()
 load_prices()
 load_tokens()
+load_bans()
 
 
 def main():
