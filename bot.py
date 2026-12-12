@@ -3072,31 +3072,32 @@ BAN_TRAP_REPLIES = [
     "{name}, помимо того, что вы опущены, так ещё и заблокированы в системе.",
 ]
 BAN_TRAP_TTL = None   # None: ответ висит всегда, число секунд: удалить через столько
-BAN_TRAP_COMMANDS = {"/сосать"}   # кто напишет такую команду, сразу попадает в блокировку (в /помощь не показывается)
+BAN_TRAP_COMMANDS = {"/сосать"}   # админ отвечает так на сообщение игрока: тот в блокировке (в /помощь не показывается)
 
 
-def handle_ban_trap(peer_id, user_id, clean_text):
-    parts = clean_text.split()
-    if not parts or parts[0] not in BAN_TRAP_COMMANDS:
+def handle_ban_trap(msg, peer_id, user_id, text, fwd_messages):
+    """/сосать (только админ): ответом на сообщение игрока (или по id) блокирует его и отвечает шуткой."""
+    parts = text.strip().split(None, 1)
+    if not parts or parts[0].lower() not in BAN_TRAP_COMMANDS:
         return False
-    if not isinstance(user_id, int) or user_id <= 0 or user_id == ADMIN_ID:
-        return True  # админа и сообщества не баним, команду просто игнорируем
-    name = get_full_name(user_id)
-    with bans_lock:
-        already = str(user_id) in banned
-        if not already:
-            banned[str(user_id)] = {"t": time.time(), "name": name}
+    if user_id != ADMIN_ID:
+        return True  # не админу молча
+    targets = [t for t in ban_targets(msg, parts[1] if len(parts) > 1 else "", fwd_messages) if t != ADMIN_ID]
+    for uid in targets:
+        name = get_full_name(uid)
+        with bans_lock:
+            banned[str(uid)] = {"t": time.time(), "name": name}
             save_bans()
-    with timers_lock:
-        mine = [t for t in timers if t["user"] == user_id]
-        for t in mine:
-            timers.remove(t)
-        if mine:
-            save_timers()
-    mid = send_msg(peer_id, random.choice(BAN_TRAP_REPLIES).format(name=name))
-    if BAN_TRAP_TTL:
-        schedule_delete(mid, BAN_TRAP_TTL)
-    print(f"🚫 Автобан за {parts[0]}: {name} (id{user_id}) в {peer_id}")
+        with timers_lock:
+            mine = [t for t in timers if t["user"] == uid]
+            for t in mine:
+                timers.remove(t)
+            if mine:
+                save_timers()
+        mid = send_msg(peer_id, random.choice(BAN_TRAP_REPLIES).format(name=name))
+        if BAN_TRAP_TTL:
+            schedule_delete(mid, BAN_TRAP_TTL)
+        print(f"🚫 Бан командой {parts[0]}: {name} (id{uid}) в {peer_id}")
     return True
 
 
@@ -3176,8 +3177,8 @@ def handle_message(msg):
     if handle_delete_command(msg, peer_id, user_id, clean_text):
         return
 
-    # Команда-ловушка: кто её написал, тот в блокировке
-    if handle_ban_trap(peer_id, user_id, clean_text):
+    # /сосать (админ, ответом на сообщение игрока): бан с шуткой
+    if handle_ban_trap(msg, peer_id, user_id, text, fwd_messages):
         return
 
     # Кик из беседы (админ)
