@@ -184,7 +184,7 @@ def _save_json(path, payload):
             json.dump(payload, f, ensure_ascii=False)
         os.replace(tmp, path)
         if path in _BACKUP_PATHS:
-            _BACKUP_DIRTY_HOOK()
+            _BACKUP_DIRTY_HOOK(path)
     except Exception as e:
         print(f"⚠️ Ошибка сохранения {os.path.basename(path)}: {e}")
 
@@ -1030,6 +1030,29 @@ def apply_price_list(text, persist=True):
     return n_prices, n_tiers, sphere
 
 
+RE_FRAME_ROW = re.compile(r"(Фрейм[А-Яа-яЁё ]*?)\s*[-–—=:]\s*(\d[\d\u00a0 ]*\d|\d)")
+
+
+def apply_frame_prices(text):
+    """Цены фреймов (наград алтаря) из списка лавки: «📦 Фрейм познания - 190962 📦 [0/10]».
+    Возвращает список (название, цена) обновлённых."""
+    done = []
+    with reward_lock:
+        for line in text.splitlines():
+            line = re.sub(r"\[[^\]]*\]", " ", line)   # «[0/10]» остаток в лавке нам не нужен
+            m = RE_FRAME_ROW.search(line)
+            if not m:
+                continue
+            key = norm_item(m.group(1))
+            price = int(re.sub(r"\D", "", m.group(2)))
+            if key.startswith("фрейм") and price > 0:
+                reward_prices[key] = price
+                done.append((key, price))
+        if done:
+            _save_reward_prices()
+    return done
+
+
 def _save_prices():
     _save_json(PRICES_FILE, {"prices": prices, "sphere": sphere_price[0]})
 
@@ -1054,7 +1077,8 @@ PRICE_USAGE = (
     "ℹ️ Цены ресурсов (админ):\n"
     "/цены + список лавки — обновить сразу много (если не влезает, двумя сообщениями)\n"
     "/цена Рваное волокно II 9300 — одна цена\n"
-    "/цена сфера 13000 — цена сферы"
+    "/цена сфера 13000 — цена сферы\n"
+    "Фреймы (награды алтаря) обновляются из того же списка лавки: строки вида «Фрейм познания - 190962»"
 )
 
 
@@ -1070,17 +1094,23 @@ def handle_price_command(peer_id, user_id, text):
     if not body.strip():
         send_msg(peer_id, PRICE_USAGE + f"\n\nСейчас в таблице цен: {len(prices)}, сфера: {fmt_money(sphere_price[0])}")
         return True
-    if head == "/цены":
+    if head == "/цены" or "\n" in body.strip() or RE_FRAME_ROW.search(body):
+        # список из лавки: ресурсы и фреймы вперемешку (в /цена тоже, чтобы не мучиться с названием команды)
+        frames = apply_frame_prices(body)
         n_p, n_t, sph = apply_price_list(body)
-        if not n_p and sph is None:
-            send_msg(peer_id, "⚠️ Не нашёл ни одной цены. Нужны строки вида: Рваное волокно I - 855")
+        if not n_p and sph is None and not frames:
+            send_msg(peer_id, "⚠️ Не нашёл ни одной цены. Нужны строки вида: Рваное волокно I - 855 или Фрейм познания - 190962")
             return True
-        msg = f"✅ Обновлено цен: {n_p}"
-        if n_t:
-            msg += f", тиров: {n_t}"
-        if sph is not None:
-            msg += f", сфера: {fmt_money(sph)}"
-        send_msg(peer_id, msg)
+        if not frames:
+            out = f"✅ Обновлено цен: {n_p}" + (f", тиров: {n_t}" if n_t else "") + \
+                  (f", сфера: {fmt_money(sph)}" if sph is not None else "")
+        else:
+            parts_msg = ([f"ресурсов {n_p}"] if n_p else []) + [f"фреймов {len(frames)}"] + \
+                        ([f"тиров {n_t}"] if n_t else []) + ([f"сфера {fmt_money(sph)}"] if sph is not None else [])
+            out = "✅ Обновлено: " + ", ".join(parts_msg)
+        if frames:
+            out += "\n" + "\n".join(f"• {k.capitalize()}: {fmt_money(v)}" for k, v in frames)
+        send_msg(peer_id, out)
         return True
     m = RE_PRICE_SPH_ONE.match(body)
     if m:
@@ -1702,7 +1732,8 @@ HELP_ADMIN = (
     "🧹 /стереть — полностью стереть данные игрока (статистика, таймеры, жетон), блокировка остаётся\n"
     "👥 /роли — роли; /права — кто что может; /роль — управление (создать, дать, выдать…)\n"
     "💾 /бэкап — прислать бэкап данных (роли, блокировки, цены, тиры, слова шифра) в тестовый чат\n"
-    "👢 /кик — убрать игрока из беседы (ответом на его сообщение или по id)\n"
+    "🔇 /мут 20 минут (или 2 часа), /размут, /муты — заглушить игрока: бот удаляет его сообщения\n"
+    "👢 /кик или «!пошёл на хуй» — убрать игрока из беседы (ответом на его сообщение или по id)\n"
     "🚫 /бан, /разбан, /баны — заблокировать игрока (ответом на его сообщение или по id): рунами пользоваться можно, но без выплат, всё остальное закрыто\n"
     "🆔 /id — ID этого чата"
 )
@@ -2880,6 +2911,8 @@ def handle_token_forward(msg, peer_id, user_id, fwd_messages, live=False):
     for fwd in fwd_messages:
         if fwd.get("from_id") not in (ATRAXIS_ID, AURORA_ID):
             continue
+        if fwd.get("_is_reply"):
+            continue   # ответ на старый жетон: это не новый жетон, обновлять нечего
         tok = parse_token(fwd.get("text") or "")
         if not tok:
             continue
@@ -2917,6 +2950,7 @@ def handle_token_forward(msg, peer_id, user_id, fwd_messages, live=False):
 # Если файлов данных нет (например, бота перенесли), при запуске он сам достанет последний бэкап из тестового чата.
 BACKUP_PEER_ID = 2000000011   # тестовый чат: сюда бот шлёт бэкапы и отсюда восстанавливает данные
 BACKUP_DELAY = 10 * 60
+BACKUP_QUIET = 6 * 3600   # мелкие данные (жетоны, слова шифра, цены) уходят в бэкап не чаще раза в 6 часов
 BACKUP_FILE = os.path.join(DATA_DIR, "backup_state.json")   # служебное: когда слать и какой чат выбран командой
 BACKUP_MARK = "💾 BOTBACKUP"
 # что сохраняем в тестовый чат (имя в бэкапе -> файл). Большие и быстро меняющиеся данные (статистика, таймеры) не входят
@@ -2934,7 +2968,9 @@ ROLE_ADMIN, ROLE_MODER, ROLE_PLAYER = "админ", "модер", "игрок"
 BUILTIN_ROLES = (ROLE_ADMIN, ROLE_MODER, ROLE_PLAYER)
 # что можно выдавать ролям: право -> какие команды открывает
 PERMS = {
-    "бан": "/бан, /разбан, /баны, /сосать",
+    "бан": "/бан, /разбан, /баны",
+    "сосать": "/сосать (бан с шуткой)",
+    "мут": "/мут, /размут, /муты",
     "кик": "/кик",
     "стереть": "/стереть",
     "дел": "ответ «дел» удаляет сообщение",
@@ -2954,14 +2990,19 @@ PERMS = {
 }
 
 
+MODER_DEFAULT_PERMS = ["бан", "кик", "кто", "add", "мут"]
+ROLES_VERSION = 2   # 2: у модера убраны «дел» и «сосать», добавлены «add» и «мут»
+
+
 def _default_roles():
     return {
         "roles": {
             ROLE_ADMIN: {"level": 100, "perms": []},
-            ROLE_MODER: {"level": 50, "perms": ["бан", "кик", "дел", "кто"]},
+            ROLE_MODER: {"level": 50, "perms": MODER_DEFAULT_PERMS},
             ROLE_PLAYER: {"level": 0, "perms": []},
         },
         "members": {},
+        "ver": ROLES_VERSION,
     }
 
 
@@ -2979,14 +3020,30 @@ def load_roles():
             roles_live["roles"].setdefault(name, {"level": lvl, "perms": []})
         roles_live.setdefault("members", {})
         roles_live.setdefault("titles", {})
+        if roles_live.get("ver", 1) < ROLES_VERSION:   # разовая миграция сохранённых ролей
+            mp = roles_live["roles"][ROLE_MODER]["perms"]
+            for gone in ("дел", "сосать"):
+                if gone in mp:
+                    mp.remove(gone)
+            for new in ("add", "мут"):
+                if new not in mp:
+                    mp.append(new)
+            roles_live["ver"] = ROLES_VERSION
+            _save_json(ROLES_FILE, {"live": roles_live})
+            mark_backup_dirty()
     st = _load_json(BACKUP_FILE, {})
     backup_state["due"] = st.get("due", 0)
     backup_state["peer"] = st.get("peer")
 
 
-def mark_backup_dirty():
-    """Данные поменялись: бэкап уйдёт через BACKUP_DELAY после последней правки."""
-    backup_state["due"] = time.time() + BACKUP_DELAY
+def mark_backup_dirty(path=None):
+    """Данные поменялись. Роли и блокировки важны: бэкап уйдёт через BACKUP_DELAY после последней правки.
+    Мелочи (жетоны, выученные слова шифра, цены, тиры) копятся: не чаще раза в BACKUP_QUIET."""
+    now = time.time()
+    if path is None or path in (ROLES_FILE, BANS_FILE):
+        backup_state["due"] = now + BACKUP_DELAY
+    elif not backup_state.get("due"):
+        backup_state["due"] = max(now + BACKUP_DELAY, backup_state.get("sent", 0) + BACKUP_QUIET)
     _save_json(BACKUP_FILE, backup_state)
 
 
@@ -3000,7 +3057,12 @@ def save_roles():
 
 def title(key):
     """Как роль называется в чате (можно переименовать командой /роль переименовать)."""
-    return roles_live.get("titles", {}).get(key, key)
+    t = roles_live.get("titles", {}).get(key, key)
+    return t[:1].upper() + t[1:]
+
+
+def cap(name):
+    return (name or "")[:1].upper() + (name or "")[1:]
 
 
 def resolve_role(name):
@@ -3037,7 +3099,8 @@ def can(uid, perm):
     if not isinstance(uid, int) or uid <= 0 or is_banned(uid):
         return False
     with roles_lock:
-        return perm in roles_live["roles"].get(role_of(uid), {}).get("perms", [])
+        r = roles_live["roles"]
+        return perm in r.get(role_of(uid), {}).get("perms", []) or perm in r.get(ROLE_PLAYER, {}).get("perms", [])
 
 
 def outranks(actor, target):
@@ -3047,45 +3110,58 @@ def outranks(actor, target):
     return role_level(actor) > role_level(target)
 
 
+ROLE_ICONS = ["🛡", "⚜️", "🔹", "🔸", "🔷", "🔶", "💠", "✴️"]   # значки для ролей ниже админа по порядку старшинства
+
+
 def format_roles():
+    """Красивый список ролей и людей в них. Базовую роль («игрок») не показываем: там все остальные.
+    Права и уровни тут не нужны, для них есть /права."""
     with roles_lock:
         by_role = {}
         for uid, r in roles_live["members"].items():
             by_role.setdefault(r, []).append(int(uid))
-        lines = ["👥 Роли и права"]
+        lines = ["👥 Роли"]
+        i = 0
         for name, info in sorted(roles_live["roles"].items(), key=lambda kv: -kv[1]["level"]):
-            perms = "все" if name == ROLE_ADMIN else (", ".join(info["perms"]) or "только обычные команды")
-            shown = title(name)
-            who = [get_full_name(u) for u in by_role.get(name, [])]
-            if name == ROLE_ADMIN:
-                who = [get_full_name(ADMIN_ID)] + who
-            lines.append(f"\n{'👑' if name == ROLE_ADMIN else '🔹'} {shown} (ур. {info['level']})")
-            lines.append(f"Права: {perms}")
-            below = [n for n, i in roles_live["roles"].items() if i["level"] < info["level"]]
-            if below:
-                lines.append("Стоит выше: " + ", ".join(title(n) for n in sorted(below, key=lambda n: -roles_live["roles"][n]["level"])))
             if name == ROLE_PLAYER:
-                lines.append("Участники: все остальные")
-            elif who:
-                lines.append("Участники: " + ", ".join(who))
-    lines.append("\nℹ️ Уровень (число) команды не открывает. Он нужен только для старшинства: бан, кик и стирание "
-                 "работают лишь на тех, чей уровень НИЖЕ. Права на команды выдаются отдельно: /роль дать. Всё про права: /права")
+                continue
+            if name == ROLE_ADMIN:
+                icon, names = "👑", [get_full_name(ADMIN_ID)]
+            else:
+                icon, names = ROLE_ICONS[i % len(ROLE_ICONS)], []
+                i += 1
+            names += [get_full_name(u) for u in by_role.get(name, [])]
+            lines.append("")
+            lines.append(f"{icon} {title(name)}")
+            lines += [f"• {n}" for n in names] or ["—"]
     return "\n".join(lines)
 
 
 def format_perms():
-    """Кто что может: право -> команды -> какие роли его имеют."""
+    """Команды по ролям: что доступно админу, модеру, каждой своей роли и игроку. Берётся из актуальных данных,
+    так что созданные позже роли появляются сами."""
     with roles_lock:
-        lines = ["🔑 Кто что может"]
-        for perm, cmds in PERMS.items():
-            holders = [n for n, i in sorted(roles_live["roles"].items(), key=lambda kv: -kv[1]["level"])
-                       if n != ROLE_ADMIN and perm in i["perms"]]
-            lines.append(f"• {perm} — {cmds}\n   у кого: {', '.join([title(ROLE_ADMIN)] + [title(h) for h in holders])}")
-        lines.append("\nТолько админ, без права выдать нельзя: /роли, /роль, /права, /бэкап")
-        lines.append("Всем игрокам открыто всё остальное: /топ, /стата, /таймеры, /доход, /помощь и т. д.")
-        lines.append("\nУровень роли (ур.) не открывает команды. Он решает, на кого они действуют: модер (50) "
-                     "может банить и кикать игроков с уровнем ниже 50, но не другого модера и не админа.")
-        lines.append("Изменить: /роль дать Название право, /роль забрать Название право")
+        roles_sorted = sorted(roles_live["roles"].items(), key=lambda kv: -kv[1]["level"])
+        base = roles_live["roles"].get(ROLE_PLAYER, {}).get("perms", [])
+        lines = ["🔑 Команды по ролям"]
+        i = 0
+        for key, info in roles_sorted:
+            if key == ROLE_PLAYER:
+                continue
+            if key == ROLE_ADMIN:
+                icon = "👑"
+                lines += ["", f"{icon} {title(key)}", "• все команды, плюс /роли, /роль, /права, /бэкап"]
+                continue
+            icon = ROLE_ICONS[i % len(ROLE_ICONS)]
+            i += 1
+            perms = [p for p in PERMS if p in info["perms"] or p in base]
+            lines += ["", f"{icon} {title(key)}"]
+            lines += [f"• {PERMS[p]}" for p in perms] or ["• только обычные команды, как у игрока"]
+        lines += ["", f"🔹 {title(ROLE_PLAYER)}"]
+        lines += [f"• {PERMS[p]}" for p in PERMS if p in base]
+        lines.append("• обычные команды: /топ, /стата, /таймеры, /доход, /помощь и т. д.")
+        lines.append("\nУ каждой роли есть и права роли «" + title(ROLE_PLAYER) + "». Изменить: /роль дать Название право, "
+                     "/роль забрать Название право или /роль задать Название право право…")
     return "\n".join(lines)
 
 
@@ -3134,6 +3210,7 @@ ROLE_USAGE = (
     "/роль права или /права — кто что может, и что значит уровень\n"
     "/роль дать Название право [право…] (или «всё»)\n"
     "/роль забрать Название право [право…]\n"
+    "/роль задать Название право право… — выставить набор целиком (заменяет прежний)\n"
     "/роль выдать Название — ответом на сообщение игрока или с id\n"
     "/роль снять — вернуть игрока в «игрок»\n"
     "Бэкап в тестовый чат уходит сам через 10 минут после последней правки. Вручную: /бэкап"
@@ -3171,11 +3248,12 @@ def handle_role_command(msg, peer_id, user_id, text, fwd_messages):
             lvl = max(1, min(99, int(args[1])))
         with roles_lock:
             if key is not None:
-                send_msg(peer_id, f"⚠️ Роль «{name}» уже есть.")
+                send_msg(peer_id, f"⚠️ Роль «{cap(name)}» уже есть.")
                 return True
-            roles_live["roles"][name] = {"level": lvl, "perms": []}
+            roles_live["roles"][name] = {"level": lvl, "perms": []}   # свои права пустые: действуют права «игрока»
             save_roles()
-        send_msg(peer_id, f"🆕 Роль «{name}» создана (уровень {lvl}). Дайте ей права: /роль дать {name} право")
+        send_msg(peer_id, f"🆕 Роль «{cap(name)}» создана: права как у роли «{title(ROLE_PLAYER)}». "
+                          f"Добавить: /роль дать {name} право")
     elif sub == "переименовать":
         new = args[1].lower() if len(args) > 1 else ""
         if key is None or not new:
@@ -3188,7 +3266,7 @@ def handle_role_command(msg, peer_id, user_id, text, fwd_messages):
                 return True
             roles_live.setdefault("titles", {})[key] = new
             save_roles()
-        send_msg(peer_id, f"✅ Роль «{name}» теперь называется «{new}». Работать можно с любым из двух названий.")
+        send_msg(peer_id, f"✅ Роль «{cap(name)}» теперь называется «{cap(new)}». Работать можно с любым из двух названий.")
     elif sub == "уровень":
         lvl = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
         with roles_lock:
@@ -3202,7 +3280,7 @@ def handle_role_command(msg, peer_id, user_id, text, fwd_messages):
     elif sub == "удалить":
         with roles_lock:
             if key is None:
-                send_msg(peer_id, f"⚠️ Роли «{name}» нет. Список: /роли")
+                send_msg(peer_id, f"⚠️ Роли «{cap(name)}» нет. Список: /роли")
                 return True
             if key == ROLE_PLAYER:
                 send_msg(peer_id, "⚠️ Базовую роль удалить нельзя: она у всех, у кого нет другой. "
@@ -3216,7 +3294,23 @@ def handle_role_command(msg, peer_id, user_id, text, fwd_messages):
             roles_live.get("titles", {}).pop(key, None)
             roles_live["members"] = {u: r for u, r in roles_live["members"].items() if r != key}
             save_roles()
-        send_msg(peer_id, f"🗑 Роль «{name}» удалена, её участники вернулись в «{title(ROLE_PLAYER)}».")
+        send_msg(peer_id, f"🗑 Роль «{cap(name)}» удалена, её участники вернулись в «{title(ROLE_PLAYER)}».")
+    elif sub == "задать":
+        wanted = [a.lower() for a in args[1:]]
+        if wanted in (["всё"], ["все"]):
+            wanted = list(PERMS)
+        if wanted in (["ничего"], ["ничего."]):
+            wanted = []
+        bad = [w for w in wanted if w not in PERMS]
+        if key is None or key == ROLE_ADMIN or bad or (not wanted and (len(args) < 2)):
+            send_msg(peer_id, ("⚠️ Неизвестное право: " + ", ".join(bad) + "\n" if bad else "") +
+                     "Формат: /роль задать Название право право… (или «всё», «ничего»). "
+                     "Заменяет весь набор. Права: /права")
+            return True
+        with roles_lock:
+            roles_live["roles"][key]["perms"] = list(dict.fromkeys(wanted))
+            save_roles()
+        send_msg(peer_id, f"✅ Роль «{title(key)}»: теперь " + (", ".join(wanted) if wanted else "только права «игрока»"))
     elif sub in ("дать", "забрать"):
         wanted = [a.lower() for a in args[1:]]
         if wanted in (["всё"], ["все"]):
@@ -3281,18 +3375,26 @@ def backup_payload():
     return out
 
 
-def send_backup(peer=None):
-    """Шлёт в тестовый чат всё, что нужно сохранить. Возвращает True при успехе."""
+def send_backup(peer=None, force=False):
+    """Шлёт в тестовый чат всё, что нужно сохранить. Если с прошлого бэкапа ничего не изменилось, молчит
+    (force=True: отправить всё равно). Возвращает True при успехе."""
     peer = peer or backup_peer()
     if not peer:
         print("⚠️ Бэкап не отправлен: не задан тестовый чат (BACKUP_PEER_ID или /бэкап здесь).")
         return False
-    data = json.dumps(backup_payload(), ensure_ascii=False, separators=(",", ":"))
+    data = json.dumps(backup_payload(), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    digest = hashlib.md5(data.encode("utf-8")).hexdigest()
+    if not force and digest == backup_state.get("hash"):
+        backup_state["due"] = 0
+        _save_json(BACKUP_FILE, backup_state)
+        return True
     chunks = [data[i:i + BACKUP_CHUNK] for i in range(0, len(data), BACKUP_CHUNK)] or [""]
     stamp = int(time.time() * 1000)  # миллисекунды: два бэкапа подряд не должны склеиться
     for i, ch in enumerate(chunks, 1):
         send_msg(peer, f"{BACKUP_MARK} {stamp} {i}/{len(chunks)}\n{ch}")
     backup_state["due"] = 0
+    backup_state["hash"] = digest
+    backup_state["sent"] = time.time()
     _save_json(BACKUP_FILE, backup_state)
     return True
 
@@ -3378,7 +3480,7 @@ def handle_backup_command(msg, peer_id, user_id, text):
         send_msg(peer_id, "♻️ Данные восстановлены из последнего бэкапа в этом чате." if ok
                  else "⚠️ Бэкап в этом чате не найден.")
     else:
-        if send_backup(backup_peer() or (peer_id if peer_id >= 2000000000 else None)):
+        if send_backup(backup_peer() or (peer_id if peer_id >= 2000000000 else None), force=True):
             if backup_peer() and backup_peer() != peer_id:
                 send_msg(peer_id, "✅ Бэкап отправлен в тестовый чат.")
         else:
@@ -3576,7 +3678,7 @@ def handle_ban_trap(msg, peer_id, user_id, text, fwd_messages):
     parts = text.strip().split(None, 1)
     if not parts or parts[0].lower() not in BAN_TRAP_COMMANDS:
         return False
-    if not can(user_id, "бан"):
+    if not can(user_id, "сосать"):
         return True  # без права молча
     targets = [t for t in ban_targets(msg, parts[1] if len(parts) > 1 else "", fwd_messages) if outranks(user_id, t)]
     for uid in targets:
@@ -3597,10 +3699,17 @@ def handle_ban_trap(msg, peer_id, user_id, text, fwd_messages):
     return True
 
 
+RE_KICK_PHRASE = re.compile(r"^!\s*пошел\s+(?:на\s*хуй|нахуй)\b[\s.!,]*", re.I)
+
+
 def handle_kick_command(msg, peer_id, user_id, text, fwd_messages):
-    """/кик (админ): убрать игрока из беседы. Ответом на его сообщение или по id. Нужны права админа беседы."""
+    """/кик или «!пошёл на хуй» (право «кик»): убрать игрока из беседы. Ответом на его сообщение или по id.
+    Нужны права админа беседы."""
+    phrase = RE_KICK_PHRASE.match(text.strip().lower().replace("ё", "е"))
     parts = text.strip().split(None, 1)
-    if not parts or parts[0].lower() != "/кик":
+    if phrase:
+        parts = ["/кик", text.strip()[phrase.end():]]
+    elif not parts or parts[0].lower() != "/кик":
         return False
     if not can(user_id, "кик"):
         return True  # не админу молча: пусть не знает, что такая команда есть
@@ -3645,6 +3754,126 @@ def handle_banned_message(msg, peer_id, user_id, text, fwd_messages):
 
 
 # ==========================================
+# 🔇 МУТ (/мут, /размут, /муты)
+# ==========================================
+# В ВК нельзя «заглушить» участника беседы через API, поэтому мут сделан так: пока он действует, бот сразу
+# удаляет каждое сообщение этого игрока (нужны права админа беседы) и не выполняет его команды.
+MUTES_FILE = os.path.join(DATA_DIR, "mutes.json")
+MUTE_MAX = 30 * 24 * 3600
+mutes_lock = threading.Lock()
+mutes = {}   # id игрока (строкой) -> {"until": когда кончится, "name": имя}
+RE_MUTE_PART = re.compile(r"(\d+)\s*(дн\w*|день|д|час\w*|ч|h|мин\w*|м|m|сек\w*|с|s)\b", re.I)
+
+
+def load_mutes():
+    raw = _load_json(MUTES_FILE, {})
+    with mutes_lock:
+        mutes.clear()
+        mutes.update({str(k): v for k, v in raw.get("users", {}).items()})
+
+
+def save_mutes():
+    _save_json(MUTES_FILE, {"users": mutes})
+
+
+def parse_mute_duration(text):
+    """'20 минут', '2 часа', '1ч 30м', '3 дня', '15' (минуты) -> секунды, иначе None."""
+    total = 0
+    for m in RE_MUTE_PART.finditer(text):
+        n, u = int(m.group(1)), m.group(2).lower()
+        total += n * (86400 if u.startswith("д") else 3600 if u.startswith(("ч", "h")) else
+                      1 if u.startswith(("с", "s")) else 60)
+    if not total:
+        m = re.search(r"(?<!\d)(\d{1,5})(?!\d)", text)
+        if m:
+            total = int(m.group(1)) * 60
+    return min(total, MUTE_MAX) if total else None
+
+
+def fmt_mute_left(sec):
+    sec = int(max(1, sec))
+    d, r = divmod(sec, 86400)
+    h, r = divmod(r, 3600)
+    mi = max(0, r // 60)
+    def word(n, one, few, many):
+        return one if n % 10 == 1 and n % 100 != 11 else few if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else many
+    parts = []
+    if d:
+        parts.append(f"{d} {word(d, 'день', 'дня', 'дней')}")
+    if h:
+        parts.append(f"{h} {word(h, 'час', 'часа', 'часов')}")
+    if mi and not d:
+        parts.append(f"{mi} {word(mi, 'минуту', 'минуты', 'минут')}")
+    return " ".join(parts) or "меньше минуты"
+
+
+def is_muted(uid):
+    if not isinstance(uid, int) or uid <= 0 or uid == ADMIN_ID:
+        return False
+    with mutes_lock:
+        info = mutes.get(str(uid))
+        if not info:
+            return False
+        if info["until"] <= time.time():
+            mutes.pop(str(uid), None)
+            save_mutes()
+            return False
+        return True
+
+
+def handle_mute_command(msg, peer_id, user_id, text, fwd_messages):
+    parts = text.strip().split(None, 1)
+    head = parts[0].lower() if parts else ""
+    if head not in ("/мут", "/размут", "/муты"):
+        return False
+    if not can(user_id, "мут"):
+        return True  # без права молча
+    args = parts[1] if len(parts) > 1 else ""
+    if head == "/муты":
+        with mutes_lock:
+            rows = [(u, i) for u, i in mutes.items() if i["until"] > time.time()]
+        if not rows:
+            send_msg(peer_id, "✅ Сейчас никто не в муте.")
+        else:
+            lines = [f"🔇 В муте ({len(rows)}):"]
+            lines += [f"• {i.get('name') or 'id' + u}: ещё {fmt_mute_left(i['until'] - time.time())}" for u, i in rows]
+            send_msg(peer_id, "\n".join(lines))
+        return True
+    # id в тексте команды ищем отдельно от срока: берём только длинные числа (id) и ссылки/упоминания
+    targets = ban_targets(msg, " ".join(re.findall(r"\[id\d+\|[^\]]*\]|vk\.com/id\d+|\bid\d{3,}\b|(?<![\w.])\d{7,12}(?![\w.])", args)), fwd_messages)
+    targets = [t for t in targets if outranks(user_id, t)]
+    if not targets:
+        send_msg(peer_id, "ℹ️ /мут 20 минут или /мут 2 часа: ответом на сообщение игрока (или с его id).\n"
+                          "/размут — снять мут, /муты — кто в муте. Сообщения игрока в муте бот удаляет (нужны права админа беседы).")
+        return True
+    if head == "/мут":
+        # срок: всё, что осталось от аргументов после id/упоминаний
+        rest = re.sub(r"\[id\d+\|[^\]]*\]|vk\.com/id\d+|\bid\d+\b|(?<![\w.])\d{7,12}(?![\w.])", " ", args)
+        sec = parse_mute_duration(rest)
+        if not sec:
+            send_msg(peer_id, "⚠️ Не понял срок. Примеры: /мут 20 минут, /мут 2 часа, /мут 1д")
+            return True
+        out = []
+        with mutes_lock:
+            for uid in targets:
+                name = get_full_name(uid)
+                mutes[str(uid)] = {"until": time.time() + sec, "name": name}
+                out.append(f"🔇 {name} в муте на {fmt_mute_left(sec)}. Его сообщения будут удаляться.")
+            save_mutes()
+        send_msg(peer_id, "\n".join(out))
+    else:
+        out = []
+        with mutes_lock:
+            for uid in targets:
+                name = get_full_name(uid)
+                was = mutes.pop(str(uid), None) is not None
+                out.append(f"🔊 {name} размучен." if was else f"ℹ️ {name} и не был в муте.")
+            save_mutes()
+        send_msg(peer_id, "\n".join(out))
+    return True
+
+
+# ==========================================
 # 📨 ОБРАБОТКА ОДНОГО СООБЩЕНИЯ
 # ==========================================
 def handle_message(msg):
@@ -3659,9 +3888,14 @@ def handle_message(msg):
 
     fwd_messages = list(msg.get("fwd_messages", []))
     if "reply_message" in msg:
-        fwd_messages.append(msg["reply_message"])
+        fwd_messages.append(dict(msg["reply_message"], _is_reply=True))   # помечаем: это ответ, а не пересылка
 
     clean_text = text.lower()
+
+    # Мут: сообщения игрока в муте удаляем и не обрабатываем
+    if is_muted(user_id):
+        delete_msg(msg.get("id"))
+        return
 
     # Жетон, выданный Авророй прямо в этом чате: отвечаем, а через TOKEN_TTL убираем всё (запрос, жетон, ответ)
     if TOKEN_STATS and peer_id in TOKEN_LIVE_PEERS and user_id in (AURORA_ID, ATRAXIS_ID):
@@ -3685,6 +3919,10 @@ def handle_message(msg):
     if handle_role_command(msg, peer_id, user_id, text, fwd_messages):
         return
     if handle_backup_command(msg, peer_id, user_id, text):
+        return
+
+    # Мут (по праву «мут»)
+    if handle_mute_command(msg, peer_id, user_id, text, fwd_messages):
         return
 
     # Кик из беседы (админ)
@@ -4150,6 +4388,7 @@ if not any(os.path.exists(pth) for pth in BACKUP_FILES.values()) and (BACKUP_PEE
         print("⚠️ Не удалось восстановить бэкап:")
         traceback.print_exc()
 load_bans()
+load_mutes()
 load_roles()
 
 
