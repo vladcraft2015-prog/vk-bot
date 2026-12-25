@@ -2948,7 +2948,7 @@ def handle_token_forward(msg, peer_id, user_id, fwd_messages, live=False):
 # Любая правка действует сразу. А через BACKUP_DELAY секунд после последней правки (ролей или блокировок)
 # бот один раз присылает в тестовый чат бэкап всех этих данных, чтобы они не пропали при замене файлов.
 # Если файлов данных нет (например, бота перенесли), при запуске он сам достанет последний бэкап из тестового чата.
-BACKUP_PEER_ID = 2000000011   # тестовый чат: сюда бот шлёт бэкапы и отсюда восстанавливает данные
+BACKUP_PEER_ID = None   # бэкап в чат выключен: данные живут в DATA_DIR (/app/data)
 BACKUP_DELAY = 10 * 60
 BACKUP_QUIET = 6 * 3600   # мелкие данные (жетоны, слова шифра, цены) уходят в бэкап не чаще раза в 6 часов
 BACKUP_FILE = os.path.join(DATA_DIR, "backup_state.json")   # служебное: когда слать и какой чат выбран командой
@@ -3361,7 +3361,7 @@ def handle_role_command(msg, peer_id, user_id, text, fwd_messages):
 
 # ---------- бэкап в тестовый чат ----------
 def backup_peer():
-    return BACKUP_PEER_ID or backup_state.get("peer")
+    return BACKUP_PEER_ID
 
 
 def backup_payload():
@@ -3454,6 +3454,9 @@ def restore_backup(peer=None):
 
 def backup_tick(now=None):
     now = time.time() if now is None else now
+    if not backup_peer():
+        backup_state["due"] = 0
+        return
     if backup_state.get("due") and now >= backup_state["due"]:
         try:
             send_backup()
@@ -4381,7 +4384,7 @@ load_altar()
 load_reward_prices()
 load_prices()
 load_tokens()
-if not any(os.path.exists(pth) for pth in BACKUP_FILES.values()) and (BACKUP_PEER_ID or _load_json(BACKUP_FILE, {}).get("peer")):
+if False:
     try:
         restore_backup(BACKUP_PEER_ID or _load_json(BACKUP_FILE, {}).get("peer"))
     except Exception:
