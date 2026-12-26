@@ -4249,6 +4249,28 @@ def handle_message(msg):
                     colossus_msg += f"\n{place}"
                 send_to_work_chats(colossus_msg)
 
+        # Разрыв пространства (@all): «Обнаружен новый разрыв пространства в секторе -9:-3…»
+        elif (
+            "разрыв пространства" in clean_text
+            and "обнаружен" in clean_text
+            and "заверш" not in clean_text
+            and "закрыт" not in clean_text
+            and "остановлен" not in clean_text
+        ):
+            rift_match = re.search(r"секторе?\s*:?\s*(-?\d+\s*:\s*-?\d+)", text, re.IGNORECASE)
+            if rift_match:
+                coords = re.sub(r"\s+", "", rift_match.group(1))
+                rift_msg = (
+                    f"@all ❄️ РАЗРЫВ ПРОСТРАНСТВА!\n"
+                    f"━━━━━━━━━━━━━━━━━━\n"
+                    f"👹 Твари Инея прорываются в обжитые сектора\n"
+                    f"📍 Координаты: {coords}"
+                )
+                place = describe_place(coords)
+                if place:
+                    rift_msg += f"\n{place}"
+                send_to_work_chats(rift_msg)
+
         # Босс на стене (@all)
         elif (
             (
