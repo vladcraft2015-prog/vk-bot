@@ -103,6 +103,19 @@ MSK = timezone(timedelta(hours=3))
 
 START_TIME = time.time()
 last_reset_time = 0  # Время последнего сброса алтаря
+RESET_TIME_FILE = os.path.join(DATA_DIR, "reset_time.json")
+
+
+def load_reset_time():
+    global last_reset_time
+    try:
+        last_reset_time = float(_load_json(RESET_TIME_FILE, {}).get("t", 0) or 0)
+    except Exception:
+        last_reset_time = 0
+
+
+def save_reset_time():
+    _save_json(RESET_TIME_FILE, {"t": last_reset_time})
 data_lock = threading.Lock()
 api_lock = threading.Lock()
 stats_lock = threading.Lock()
@@ -702,7 +715,8 @@ def check_aurora_trigger(fwd_messages, current_time, user_id):
             continue
         if AURORA_TRIGGER in fwd.get("text", ""):
             fwd_date = fwd.get("date", 0)
-            if (current_time - fwd_date) <= 900 or user_id == ADMIN_ID:
+            # Устаревшим считается только сообщение, полученное до последнего сброса алтаря
+            if fwd_date > last_reset_time:
                 return "VALID"
             else:
                 return "EXPIRED"
@@ -4146,6 +4160,7 @@ def handle_message(msg):
             with data_lock:
                 runes.clear()
                 last_reset_time = time.time()
+                save_reset_time()
                 save_data(runes)
             send_msg(peer_id, "🗑 База рун полностью очищена.")
             return
@@ -4159,8 +4174,8 @@ def handle_message(msg):
     if trigger_status == "EXPIRED":
         send_msg(
             peer_id,
-            "⚠️ Это сообщение от Авроры слишком старое!\n"
-            "Принимаются только свежие сообщения (не старше 15 минут).",
+            "⚠️ Это сообщение от Авроры устарело!\n"
+            "Оно получено до последнего сброса алтаря.",
         )
         return
 
@@ -4212,6 +4227,7 @@ def handle_message(msg):
                 snapshot_altar()
                 runes.clear()
                 last_reset_time = time.time()
+                save_reset_time()
                 save_data(runes)
 
             response = (
@@ -4325,6 +4341,7 @@ def handle_message(msg):
             return
 
         # --- В) СБОР РУН ---
+        stale_rune = False
         for fwd in fwd_messages:
             # Принимаем только сообщения, пересланные от сообщества Атраксис
             if fwd.get("from_id") != ATRAXIS_ID:
@@ -4332,14 +4349,16 @@ def handle_message(msg):
 
             fwd_date = fwd.get("date", int(current_time))
 
-            # Игнорируем сообщения, отправленные до последнего сброса
-            if fwd_date <= last_reset_time:
-                continue
-
             fwd_text = fwd.get("text", "")
             fwd_text_lower = fwd_text.lower()
 
-            if (current_time - fwd_date) <= 1800 or user_id == ADMIN_ID:
+            # Руна, найденная до последнего сброса алтаря, устарела (возраст сообщения не важен)
+            if fwd_date <= last_reset_time:
+                if "реликвия активна" in fwd_text_lower and "аспект:" in fwd_text_lower:
+                    stale_rune = True
+                continue
+
+            if True:
                 if (
                     "реликвия активна" in fwd_text_lower
                     and "аспект:" in fwd_text_lower
@@ -4388,6 +4407,9 @@ def handle_message(msg):
                         if trigger_broadcast:
                             broadcast_notification()
                         break
+        else:
+            if stale_rune:
+                send_msg(peer_id, "⚠️ Руна устарела: она получена до последнего сброса алтаря.")
 
 
 # ==========================================
@@ -4406,6 +4428,7 @@ load_altar()
 load_reward_prices()
 load_prices()
 load_tokens()
+load_reset_time()
 if False:
     try:
         restore_backup(BACKUP_PEER_ID or _load_json(BACKUP_FILE, {}).get("peer"))
