@@ -7,33 +7,33 @@ import re
 import threading
 import time
 import traceback
-from collections import Counter
-from datetime import datetime, timedelta, timezone
+from collections import Counter[Translate↓]
+from datetime import datetime, timedelta, timezone[Translate↓]
 
 import vk_api
-from vk_api.longpoll import VkEventType, VkLongPoll
-from vk_api.utils import get_random_id
+from vk_api.longpoll import VkEventType, VkLongPoll[Translate↓][Translate↓]
+from vk_api.utils import get_random_id[Translate↓][Translate↓]
 
 # ==========================================
-# ⚙️ НАСТРОЙКИ И ДАННЫЕ
+# ⚙️ НАСТРОЙКИ И ДАННЫЕ[Translate↓][Translate↓][Translate↓][Translate↓]
 # ==========================================
-# Токен VK (берётся из переменной окружения VK_TOKEN или подставьте свой вместо строки ниже)
-TOKEN = os.environ.get("VK_TOKEN", "ВАШ_ТОКЕН_ПОЛЬЗОВАТЕЛЯ")
+# Токен VK (берётся из переменной окружения VK_TOKEN или подставьте свой вместо строки ниже)[Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓]
+TOKEN = os.environ.get("VK_TOKEN", "ВАШ_ТОКЕН_ПОЛЬЗОВАТЕЛЯ")[Translate↓][Translate↓][Translate↓][Translate↓]
 
 # ID администратора
 ADMIN_ID = 550216110
 
-# ID сообщества ИИ Авроры (события в общем чате и сброс алтаря)
+# ID сообщества ИИ Авроры (события в общем чате и сброс алтаря)[Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓]
 AURORA_ID = -235592858
 
-# ID сообщества Атраксис (игра): от него принимаются руны, сборы и таймеры
+# ID сообщества Атраксис (игра): от него принимаются руны, сборы и таймеры[Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓]
 ATRAXIS_ID = -207204359
 
-# Путь для сохранения данных
-DATA_DIR = os.environ.get("DATA_DIR", "/app/data")
+# Путь для сохранения данных[Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓]
+DATA_DIR = os.environ.get("DATA_DIR", "/app/data")[Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓]
 os.makedirs(DATA_DIR, exist_ok=True)
-DATA_FILE = os.path.join(DATA_DIR, "runes_data.json")
-STATS_FILE = os.path.join(DATA_DIR, "stats_data.json")
+DATA_FILE = os.path.join(DATA_DIR, "runes_data.json")[Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓]
+STATS_FILE = os.path.join(DATA_DIR, "stats_data.json")[Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓][Translate↓]
 TIMERS_FILE = os.path.join(DATA_DIR, "timers_data.json")
 
 # ID бесед
